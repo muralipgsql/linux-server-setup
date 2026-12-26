@@ -7,8 +7,7 @@ A collection of automated installation and configuration scripts for Linux serve
 Install Vim, Tmux, Gruvbox and Bash customizations with a single command:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YOUR_USERNAME/linux-server-setup/main/vim-tmux/install-vim-tmux-universal.sh | sudo bash
-```
+curl -fsSL https://raw.githubusercontent.com/muralipgsql/linux-server-setup/main/vim-tmux/install-vim-tmux-universal.sh | sudo bash```
 
 **That's it!** The installer automatically detects the available package manager, installs the required packages and configures your environment.
 
