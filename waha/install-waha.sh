@@ -68,25 +68,6 @@ log "Installing WAHA '${WAHA_REF}' on port ${WAHA_PORT}"
 
 #--- 1. Base packages ----------------------------------------------------------
 log "Installing prerequisites..."
-#--- apt/dpkg health: wait for other installs, repair an interrupted dpkg ----------
-apt_ready() {
-  if command -v fuser >/dev/null 2>&1; then
-    local n=0
-    while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
-      (( n++ == 0 )) && echo "Another apt/dpkg process is running - waiting (up to 5 min)..."
-      (( n > 60 )) && { echo "ERROR: apt/dpkg is still busy after 5 minutes." >&2; exit 1; }
-      sleep 5
-    done
-  fi
-  if ! DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold \
-     || ! DEBIAN_FRONTEND=noninteractive apt-get -f install -y -qq; then
-    echo "ERROR: dpkg is in a broken state and could not be repaired automatically." >&2
-    echo "       Run:  dpkg --configure -a   and send the error it prints." >&2
-    exit 1
-  fi
-}
-apt_ready
-
 apt-get update -qq
 apt-get install -y -qq ca-certificates curl gnupg git build-essential \
   python3 openssl ffmpeg jq unzip wget >/dev/null
@@ -145,30 +126,72 @@ log "Building (nest build)..."
 waha_run "yarn build"
 [[ -f "${WAHA_DIR}/dist/main.js" ]] || { err "Build failed - dist/main.js missing."; exit 1; }
 
-#--- 5b. Web Dashboard (pinned revision from waha.config.json) -----------------
+#--- 5b. Web Dashboard (safe installation, pinned revision) --------------------
 log "Fetching Web Dashboard (pinned in waha.config.json)..."
-DASH_REPO="$(jq -r '.waha.dashboard.repo // empty' "${WAHA_DIR}/waha.config.json")"
-DASH_SHA="$(jq -r '.waha.dashboard.ref // empty' "${WAHA_DIR}/waha.config.json")"
+
+DASH_CONFIG="${WAHA_DIR}/waha.config.json"
+[[ -f "${DASH_CONFIG}" ]] || { err "${DASH_CONFIG} not found."; exit 1; }
+
+DASH_REPO="$(jq -r '.waha.dashboard.repo // empty' "${DASH_CONFIG}")"
+DASH_SHA="$(jq -r '.waha.dashboard.ref // empty' "${DASH_CONFIG}")"
+
 if [[ -z "${DASH_REPO}" || -z "${DASH_SHA}" ]]; then
   err "Dashboard repository/ref missing in waha.config.json."
   exit 1
 fi
 log "Dashboard: ${DASH_REPO}@${DASH_SHA:0:12}"
+
 TMPZ="$(mktemp -d)"
-trap 'rm -rf "${TMPZ}"' EXIT
+STAGE="${WAHA_DIR}/dist/dashboard.new"
+trap 'rm -rf "${TMPZ}" "${STAGE}"' EXIT
+
 curl -fL --retry 3 --retry-delay 2 \
-  "https://github.com/${DASH_REPO}/archive/${DASH_SHA}.zip" -o "${TMPZ}/dash.zip"
-unzip -q "${TMPZ}/dash.zip" -d "${TMPZ}/x"
-DASH_INDEX="$(find "${TMPZ}/x" -type f -name index.html -print -quit)"
-[[ -n "${DASH_INDEX}" ]] || { err "Dashboard archive contains no index.html."; exit 1; }
-DASH_SOURCE="$(dirname "${DASH_INDEX}")"
-rm -rf "${WAHA_DIR}/dist/dashboard"
-mkdir -p "${WAHA_DIR}/dist/dashboard"
-cp -a "${DASH_SOURCE}/." "${WAHA_DIR}/dist/dashboard/"
+  "https://github.com/${DASH_REPO}/archive/${DASH_SHA}.zip" \
+  -o "${TMPZ}/dashboard.zip"
+
+unzip -q "${TMPZ}/dashboard.zip" -d "${TMPZ}/extracted"
+
+# Find the real dashboard root (the folder holding _nuxt), not Sessions/index.html
+NUXT_DIR="$(find "${TMPZ}/extracted" -type d -name _nuxt -print -quit)"
+if [[ -z "${NUXT_DIR}" ]]; then
+  err "Dashboard _nuxt assets missing."
+  exit 1
+fi
+DASH_SOURCE="$(dirname "${NUXT_DIR}")"
+
+if [[ ! -f "${DASH_SOURCE}/index.html" ]]; then
+  err "Main dashboard index.html missing."
+  exit 1
+fi
+
+# Avoid 'find | grep -q' here: with pipefail, grep exiting early can make
+# the pipeline report failure (SIGPIPE) even though files exist.
+if [[ -z "$(find "${NUXT_DIR}" -type f \( -name '*.js' -o -name '*.css' \) -print -quit)" ]]; then
+  err "Dashboard JavaScript/CSS assets missing."
+  exit 1
+fi
+
+log "Validating dashboard assets..."
+rm -rf "${STAGE}"
+mkdir -p "${STAGE}"
+cp -a "${DASH_SOURCE}/." "${STAGE}/"
+chown -R "${WAHA_USER}:${WAHA_USER}" "${STAGE}"
+
+# Keep the old dashboard as a backup until the new one is in place.
+# (Remove any stale backup first, otherwise mv would nest into it.)
+rm -rf "${WAHA_DIR}/dist/dashboard.backup"
+if [[ -d "${WAHA_DIR}/dist/dashboard" ]]; then
+  mv "${WAHA_DIR}/dist/dashboard" "${WAHA_DIR}/dist/dashboard.backup"
+fi
+mv "${STAGE}" "${WAHA_DIR}/dist/dashboard"
 chown -R "${WAHA_USER}:${WAHA_USER}" "${WAHA_DIR}/dist/dashboard"
-test -f "${WAHA_DIR}/dist/dashboard/index.html"
-log "Dashboard installed: ${WAHA_DIR}/dist/dashboard/index.html"
-rm -rf "${TMPZ}"; trap - EXIT
+
+test -f "${WAHA_DIR}/dist/dashboard/index.html" \
+  || { err "Dashboard install verification failed."; exit 1; }
+
+rm -rf "${TMPZ}"
+trap - EXIT
+log "Dashboard installed and assets validated: ${WAHA_DIR}/dist/dashboard/index.html"
 
 #--- 6. Environment (credentials created once, never changed) ------------------
 ENV_FILE="${WAHA_DIR}/.env"
